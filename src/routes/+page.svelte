@@ -1,11 +1,12 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-import { authState, initAuth } from '$lib/stores.svelte.js';
-	import { startOAuthFlow, logout, getClientId } from '$lib/auth.js';
-	import { fetchRecentSleep, totalMinutes } from '$lib/fitbit.js';
-	import type { DaySleepData, SleepLog } from '$lib/types.js';
+	import {
+		GOOGLE_CLIENT_ID, authorizeSleep, prepareGoogleAuthorization, type GoogleSession
+	} from '$lib/auth.js';
+	import { dateKey, shiftDay, wallTime } from '$lib/calendar.js';
+	import { fetchSleep, SessionExpired } from '$lib/google-health.js';
+	import type { SleepLog, SleepStage, TimeRange } from '$lib/types.js';
 
-	const todayStr = new Date().toISOString().slice(0, 10);
 	const JP_DOW = ['日', '月', '火', '水', '木', '金', '土'];
 
 	// Japanese national holidays 2025–2027
@@ -61,217 +62,236 @@ import { authState, initAuth } from '$lib/stores.svelte.js';
 	];
 	const MIDNIGHT_PCT = H(3); // 00:00 is 3h from 21:00
 
-	// ── State ──────────────────────────────────────────────────────────────────
+	let today = $state(dateKey(new Date()));
 	let period = $state<14 | 28>(14);
-	let pageOffset = $state(0); // days to look back from today
-	let allSleepData = $state<Map<string, DaySleepData>>(new Map());
+	let pageOffset = $state(0);
+	let days = $state.raw(new Map<string, SleepLog[]>());
 	let loading = $state(false);
 	let loadError = $state('');
 	let selectedDate = $state<string | null>(null);
 	let darkMode = $state(true);
+	let session = $state.raw<GoogleSession | null>(null);
+	let authReady = $state(false);
+	let preparing = $state(Boolean(GOOGLE_CLIENT_ID));
+	let connecting = $state(false);
+	let authError = $state('');
+	let activeRequest: AbortController | undefined;
+	let disposed = false;
 
-	// ── Derived ────────────────────────────────────────────────────────────────
-	const gridDays = $derived.by(() => {
-		const days: string[] = [];
-		for (let i = period - 1; i >= 0; i--) {
-			const d = new Date();
-			d.setDate(d.getDate() - pageOffset - i);
-			days.push(d.toISOString().slice(0, 10));
-		}
-		return days;
+	const stageStyles: Record<SleepStage, { label: string; color: string }> = {
+		deep: { label: 'Deep', color: '#2563eb' },
+		light: { label: 'Light', color: '#60a5fa' },
+		rem: { label: 'REM', color: '#a855f7' },
+		awake: { label: 'Awake', color: '#ef4444' },
+		asleep: { label: 'Asleep', color: '#0d9488' },
+		restless: { label: 'Restless', color: '#d97706' },
+		unknown: { label: 'Stage unavailable', color: '#94a3b8' }
+	};
+
+	const firstDay = $derived(shiftDay(today, 1 - pageOffset - period));
+	const lastDay = $derived(shiftDay(today, -pageOffset));
+	const gridDays = $derived(Array.from({ length: period }, (_, index) => shiftDay(firstDay, index)));
+	const gridData = $derived.by(() => {
+		const logs = [shiftDay(firstDay, -1), ...gridDays, shiftDay(lastDay, 1)]
+			.flatMap((date) => days.get(date) ?? [])
+			.sort((a, b) => a.start - b.start);
+
+		return gridDays.map((date) => {
+			const start = new Date(`${shiftDay(date, -1)}T21:00:00`).getTime();
+			const end = new Date(`${date}T21:00:00`).getTime();
+			const sessions = logs.filter((log) => log.start < end && log.end > start);
+			return {
+				date,
+				sessions,
+				// A sleep that crosses 21:00 is drawn on both rows and counted on the row it ends on.
+				minutesAsleep: sleepTotal(sessions.filter((log) => log.end <= end)),
+				segments: sessions.flatMap((log) => {
+					const stages = log.segments.length
+						? log.segments
+						: [{ start: log.start, end: log.end, stage: 'unknown' as const }];
+					return stages.flatMap((segment) => position(segment, start, end, segment.stage));
+				}),
+				awakenings: sessions.flatMap((log) => log.shortAwakenings)
+					.flatMap((span) => position(span, start, end, 'awake')),
+				outOfBed: sessions.flatMap((log) => log.outOfBed)
+					.flatMap((span) => position(span, start, end, 'out-of-bed'))
+			};
+		});
 	});
+	const selection = $derived(gridData.find((row) => row.date === selectedDate));
 
-	// Pre-compute per-day timeline data.
-	// Each row D has a FIXED 24h window [(D-1) 21:00 → D 21:00].
-	// primaryLog: sleep whose startTime falls in [winStart, winEnd].
-	// backLog: sleep that started before winStart but ends after it (spills from previous row).
-	const gridData = $derived.by(() => gridDays.map(date => {
-		const prev = prevDateStr(date);
-		const winStart = new Date(prev + 'T21:00:00').getTime();
-		const winEnd = winStart + WIN_MS;
-
-		const primaryLog = ([date, prev] as const)
-			.map(d => allSleepData.get(d)?.mainSleep)
-			.find((sl): sl is import('$lib/types.js').SleepLog => {
-				if (!sl) return false;
-				const t = new Date(sl.startTime).getTime();
-				return t >= winStart && t < winEnd;
-			}) ?? null;
-
-		// Back-spillover: yesterday's sleep that crossed the 21:00 boundary into today
-		const backLog = ([prev, prevDateStr(prev)] as const)
-			.map(d => allSleepData.get(d)?.mainSleep)
-			.find((sl): sl is import('$lib/types.js').SleepLog => {
-				if (!sl) return false;
-				const startT = new Date(sl.startTime).getTime();
-				const endT = new Date(sl.endTime).getTime();
-				return startT < winStart && endT > winStart;
-			}) ?? null;
-
-		const log = primaryLog ?? backLog;
-		const primarySegs = primaryLog ? makeSegments(primaryLog, winStart, winEnd) : [];
-		const backSegs = backLog ? makeSegments(backLog, winStart, winEnd) : [];
-		return { date, log, primarySegs, backSegs };
-	}));
-
-	const selectedSleep = $derived(selectedDate ? allSleepData.get(selectedDate) ?? null : null);
-
-	// ── Helpers ────────────────────────────────────────────────────────────────
-	function dateLabel(dateStr: string): string {
-		const d = new Date(dateStr + 'T12:00:00');
-		const mm = String(d.getMonth() + 1).padStart(2, '0');
-		const dd = String(d.getDate()).padStart(2, '0');
-		return `${mm}-${dd}（${JP_DOW[d.getDay()]}）`;
+	function position<T>(span: TimeRange, start: number, end: number, kind: T) {
+		const from = Math.max(span.start, start);
+		const until = Math.min(span.end, end);
+		if (until <= from) return [];
+		const origin = wallTime(start);
+		const left = wallTime(from) - origin;
+		const width = wallTime(until) - origin - left;
+		return width > 0 ? [{ left: left / WIN_MS * 100, width: width / WIN_MS * 100, kind }] : [];
 	}
 
-	function dateLabelClass(dateStr: string, hasLog: boolean): string {
-		if (dateStr === todayStr) return 'text-indigo-500 dark:text-indigo-400 font-medium';
-		if (JP_HOLIDAYS.has(dateStr)) return 'text-red-500 dark:text-red-400';
-		const dow = new Date(dateStr + 'T12:00:00').getDay();
+	function sleepTotal(logs: SleepLog[]): number | null {
+		if (!logs.length) return null;
+		let total = 0;
+		let end = -Infinity;
+		for (const log of logs) {
+			if (log.minutesAsleep === null || log.start < end) return null;
+			total += log.minutesAsleep;
+			end = log.end;
+		}
+		return total;
+	}
+
+	function dateLabel(date: string): string {
+		const day = new Date(`${date}T12:00:00`).getDay();
+		return `${date.slice(5)}（${JP_DOW[day]}）`;
+	}
+
+	function dateLabelClass(date: string, hasLog: boolean): string {
+		if (date === today) return 'text-indigo-500 dark:text-indigo-400 font-medium';
+		if (JP_HOLIDAYS.has(date)) return 'text-red-500 dark:text-red-400';
+		const dow = new Date(date + 'T12:00:00').getDay();
 		if (dow === 0) return 'text-red-500 dark:text-red-400';
 		if (dow === 6) return 'text-blue-500 dark:text-blue-400';
 		return hasLog ? 'text-gray-700 dark:text-slate-300' : 'text-gray-400 dark:text-slate-600';
 	}
 
-	function levelColor(level: string): string {
-		const colors: Record<string, string> = {
-			deep: '#2563eb',
-			light: '#60a5fa',
-			rem: '#a855f7',
-			wake: '#ef4444',
-			asleep: '#60a5fa',
-			restless: '#f97316',
-			awake: '#ef4444',
-		};
-		return colors[level] ?? '#94a3b8';
-	}
-
-	// Build renderable segments from a sleep log, clipped to [winStart, winEnd].
-	function makeSegments(
-		log: SleepLog,
-		winStart: number,
-		winEnd: number
-	): Array<{ left: number; width: number; level: string }> {
-		function clip(s: number, e: number, level: string) {
-			const cs = Math.max(s, winStart);
-			const ce = Math.min(e, winEnd);
-			if (ce <= cs) return null;
-			return { left: (cs - winStart) / WIN_MS * 100, width: (ce - cs) / WIN_MS * 100, level };
-		}
-		if (log.levels?.data?.length) {
-			return log.levels.data.flatMap((seg) => {
-				const s = new Date(seg.dateTime).getTime();
-				const r = clip(s, s + seg.seconds * 1000, seg.level);
-				return r ? [r] : [];
-			});
-		}
-		const r = clip(new Date(log.startTime).getTime(), new Date(log.endTime).getTime(), 'asleep');
-		return r ? [r] : [];
-	}
-
-	function prevDateStr(dateStr: string): string {
-		const d = new Date(dateStr + 'T12:00:00');
-		d.setDate(d.getDate() - 1);
-		return d.toISOString().slice(0, 10);
-	}
-
-	function nextDateStr(dateStr: string): string {
-		const d = new Date(dateStr + 'T12:00:00');
-		d.setDate(d.getDate() + 1);
-		return d.toISOString().slice(0, 10);
-	}
-
-	function formatHHMM(minutes: number): string {
-		const h = Math.floor(minutes / 60);
-		const m = minutes % 60;
-		return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-	}
-
-	function formatDuration(minutes: number): string {
+	function formatDuration(minutes: number | null): string {
+		if (minutes === null) return '—';
 		const h = Math.floor(minutes / 60);
 		const m = minutes % 60;
 		return h > 0 ? `${h}h ${m}m` : `${m}m`;
 	}
 
-	function phaseLabel(phase: string): string {
-		return ({ deep: 'Deep', light: 'Light', rem: 'REM', wake: 'Awake' } as Record<string, string>)[phase] ?? phase;
-	}
-
-	// ── Theme ──────────────────────────────────────────────────────────────────
-	function applyTheme(dark: boolean) {
-		if (dark) document.documentElement.classList.add('dark');
-		else document.documentElement.classList.remove('dark');
+	function formatTime(instant: number): string {
+		return new Date(instant).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 	}
 
 	function toggleTheme() {
 		darkMode = !darkMode;
-		applyTheme(darkMode);
-		localStorage.setItem('dormio_theme', darkMode ? 'dark' : 'light');
+		document.documentElement.classList.toggle('dark', darkMode);
+		try {
+			localStorage.setItem('dormio_theme', darkMode ? 'dark' : 'light');
+		} catch {
+			// Theme still works for the current page when storage is unavailable.
+		}
 	}
 
-	// ── Data loading ───────────────────────────────────────────────────────────
-	async function loadData(beforeDate?: string) {
-		if (!authState.isAuthenticated) return;
+	async function prepareAuth() {
+		if (!GOOGLE_CLIENT_ID) return;
+		preparing = true;
+		authError = '';
+		try {
+			await prepareGoogleAuthorization();
+			authReady = true;
+		} catch (error) {
+			authError = errorMessage(error);
+		} finally {
+			preparing = false;
+		}
+	}
+
+	function errorMessage(error: unknown) {
+		return error instanceof Error ? error.message : 'Something went wrong. Please try again.';
+	}
+
+	async function connect() {
+		connecting = true;
+		authError = '';
+		try {
+			const authorized = await authorizeSleep();
+			if (disposed) return;
+			today = dateKey(new Date());
+			session = authorized;
+			await loadData();
+		} catch (error) {
+			authError = errorMessage(error);
+		} finally {
+			connecting = false;
+		}
+	}
+
+	async function loadData(refresh = false) {
+		if (!session) return;
+		if (session.expiresAt <= Date.now()) {
+			expireSession();
+			return;
+		}
+
+		// Include the neighboring midnights so sessions crossing the 21:00 boundary can be drawn.
+		const range = [shiftDay(firstDay, -1), ...gridDays, shiftDay(lastDay, 1)];
+		const needed = range.filter((day) => refresh || !days.has(day));
+		if (!needed.length) return;
+		const from = needed[0];
+		const until = shiftDay(needed[needed.length - 1], 1);
+		const request = new AbortController();
+		activeRequest?.abort();
+		activeRequest = request;
 		loading = true;
 		loadError = '';
+
 		try {
-			const newData = await fetchRecentSleep(beforeDate);
-			if (beforeDate) {
-				allSleepData = new Map([...allSleepData, ...newData]);
-			} else {
-				allSleepData = newData;
+			const logs = await fetchSleep(session, from, until, request.signal);
+			if (request.signal.aborted) return;
+			const nextDays = new Map(days);
+			for (const day of range) {
+				if (day >= from && day < until) nextDays.set(day, []);
 			}
-		} catch (e) {
-			loadError = e instanceof Error ? e.message : String(e);
-			if (loadError === 'AUTH_EXPIRED') {
-				authState.isAuthenticated = false;
-				loadError = 'Session expired. Please reconnect.';
+			for (const log of logs) {
+				const day = dateKey(new Date(log.end));
+				if (day >= from && day < until) nextDays.get(day)?.push(log);
 			}
+			days = nextDays;
+		} catch (error) {
+			if (request.signal.aborted) return;
+			if (error instanceof SessionExpired) expireSession();
+			else loadError = errorMessage(error);
 		} finally {
-			loading = false;
+			if (activeRequest === request) {
+				loading = false;
+				activeRequest = undefined;
+			}
 		}
 	}
 
-	// ── Pagination ─────────────────────────────────────────────────────────────
-	async function goBack() {
-		pageOffset += period;
+	function showPeriod(nextOffset: number, nextPeriod = period) {
+		pageOffset = nextOffset;
+		period = nextPeriod;
 		selectedDate = null;
-		// Fetch more data if oldest displayed day isn't covered yet
-		const oldest = gridDays[0];
-		const dates = Array.from(allSleepData.keys()).sort();
-		const oldestFetched = dates[0] ?? todayStr;
-		if (oldest < oldestFetched) {
-			const bd = new Date(oldest + 'T12:00:00');
-			bd.setDate(bd.getDate() + 1);
-			await loadData(bd.toISOString().slice(0, 10));
-		}
+		loadError = '';
+		void loadData();
 	}
 
-	function goForward() {
-		pageOffset = Math.max(0, pageOffset - period);
+	function disconnect() {
+		activeRequest?.abort();
+		activeRequest = undefined;
+		session = null;
+		days = new Map();
 		selectedDate = null;
-	}
-
-	function setPeriod(p: 14 | 28) {
-		period = p;
 		pageOffset = 0;
-		selectedDate = null;
+		loading = false;
+		loadError = '';
 	}
 
-	function handleLogout() {
-		logout();
-		authState.isAuthenticated = false;
-		allSleepData = new Map();
-		selectedDate = null;
+	function expireSession() {
+		disconnect();
+		authError = 'Your Google session expired. Connect again to continue.';
 	}
 
-	// ── Lifecycle ──────────────────────────────────────────────────────────────
 	onMount(() => {
-		const saved = localStorage.getItem('dormio_theme');
-		darkMode = saved !== 'light';
-		applyTheme(darkMode);
-		initAuth();
-		if (authState.isAuthenticated) loadData();
+		try {
+			localStorage.removeItem('dormio_token');
+			localStorage.removeItem('dormio_pkce_verifier');
+			darkMode = localStorage.getItem('dormio_theme') !== 'light';
+		} catch {
+			// A storage restriction does not prevent Google authorization.
+		}
+		document.documentElement.classList.toggle('dark', darkMode);
+		void prepareAuth();
+		return () => {
+			disposed = true;
+			activeRequest?.abort();
+		};
 	});
 </script>
 
@@ -287,37 +307,35 @@ import { authState, initAuth } from '$lib/stores.svelte.js';
 			>
 				{#if darkMode}☀️{:else}🌙{/if}
 			</button>
-			{#if authState.isAuthenticated}
-				<button
-					onclick={handleLogout}
-					class="rounded-lg bg-gray-200 dark:bg-slate-800 px-3 py-1.5 text-sm text-gray-700 dark:text-slate-300 hover:bg-gray-300 dark:hover:bg-slate-700"
-				>
+			{#if session}
+				<button onclick={disconnect} class="rounded-lg bg-gray-200 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-300 dark:bg-slate-800 dark:text-slate-300">
 					Disconnect
-				</button>
-			{:else}
-				<button
-					onclick={() => startOAuthFlow()}
-					class="rounded-lg bg-indigo-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-indigo-500"
-				>
-					Connect Fitbit
 				</button>
 			{/if}
 		</div>
 	</header>
 
-	{#if !authState.isAuthenticated}
+	{#if !session}
 		<div class="flex min-h-[60vh] flex-col items-center justify-center text-center">
 			<div class="mb-6 text-6xl">🌙</div>
 			<h2 class="mb-2 text-xl font-semibold text-gray-800 dark:text-slate-200">Sleep Calendar</h2>
-			<p class="mb-8 max-w-sm text-gray-600 dark:text-slate-400">
-				Connect your Fitbit account to visualize your sleep phases.
+			<p class="mb-6 max-w-sm text-gray-600 dark:text-slate-400">
+				Connect Google Health to see your sleep sessions and stages.
 			</p>
-			<button
-				onclick={() => startOAuthFlow()}
-				class="rounded-xl bg-indigo-600 px-6 py-3 font-medium text-white hover:bg-indigo-500"
-			>
-				Connect Fitbit
-			</button>
+			{#if !GOOGLE_CLIENT_ID}
+				<p class="text-sm text-gray-600 dark:text-slate-400">Google Health is not configured for this site.</p>
+			{:else}
+				{#if authError}
+					<p role="alert" class="mb-4 text-sm text-red-600 dark:text-red-400">{authError}</p>
+				{/if}
+				<button
+					onclick={authReady ? connect : prepareAuth}
+					disabled={preparing || connecting}
+					class="rounded-xl bg-indigo-600 px-6 py-3 font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+				>
+					{preparing ? 'Loading Google authorization…' : connecting ? 'Connecting…' : authReady ? 'Connect Google Health' : 'Retry Google authorization'}
+				</button>
+			{/if}
 		</div>
 	{:else}
 		<div class="grid grid-cols-1 gap-6 lg:grid-cols-3">
@@ -326,29 +344,37 @@ import { authState, initAuth } from '$lib/stores.svelte.js';
 				<!-- Controls -->
 				<div class="mb-4 flex items-center gap-2">
 					<button
-						onclick={() => setPeriod(14)}
+						onclick={() => showPeriod(0, 14)}
+						disabled={loading}
 						class="rounded-lg px-4 py-1.5 text-sm font-medium transition-colors
 							{period === 14 ? 'bg-indigo-600 text-white' : 'bg-gray-200 dark:bg-slate-800 text-gray-600 dark:text-slate-400 hover:bg-gray-300 dark:hover:bg-slate-700'}"
 					>
 						2 weeks
 					</button>
 					<button
-						onclick={() => setPeriod(28)}
+						onclick={() => showPeriod(0, 28)}
+						disabled={loading}
 						class="rounded-lg px-4 py-1.5 text-sm font-medium transition-colors
 							{period === 28 ? 'bg-indigo-600 text-white' : 'bg-gray-200 dark:bg-slate-800 text-gray-600 dark:text-slate-400 hover:bg-gray-300 dark:hover:bg-slate-700'}"
 					>
 						4 weeks
 					</button>
 					<div class="ml-auto flex items-center gap-1">
+						<button onclick={() => loadData(true)} disabled={loading} class="rounded-lg bg-gray-200 px-3 py-1.5 text-sm text-gray-600 dark:bg-slate-800 dark:text-slate-400">
+							Refresh
+						</button>
 						<button
-							onclick={goBack}
+							onclick={() => showPeriod(pageOffset + period)}
+							disabled={loading}
+							aria-label="Previous period"
 							class="rounded-lg bg-gray-200 dark:bg-slate-800 px-3 py-1.5 text-sm text-gray-600 dark:text-slate-400 hover:bg-gray-300 dark:hover:bg-slate-700"
 						>
 							◀
 						</button>
 						<button
-							onclick={goForward}
-							disabled={pageOffset === 0}
+							onclick={() => showPeriod(Math.max(0, pageOffset - period))}
+							disabled={loading || pageOffset === 0}
+							aria-label="Next period"
 							class="rounded-lg bg-gray-200 dark:bg-slate-800 px-3 py-1.5 text-sm text-gray-600 dark:text-slate-400 hover:bg-gray-300 dark:hover:bg-slate-700 disabled:opacity-30"
 						>
 							▶
@@ -357,13 +383,14 @@ import { authState, initAuth } from '$lib/stores.svelte.js';
 				</div>
 
 				{#if loading}
-					<div class="flex h-64 items-center justify-center">
+					<div role="status" class="flex h-64 items-center justify-center">
+						<span class="sr-only">Loading sleep data</span>
 						<div class="h-8 w-8 animate-spin rounded-full border-4 border-indigo-500 border-t-transparent"></div>
 					</div>
 				{:else if loadError}
-					<div class="rounded-xl bg-red-50 dark:bg-red-900/30 p-4 text-center text-sm text-red-600 dark:text-red-400">
+					<div role="alert" class="rounded-xl bg-red-50 dark:bg-red-900/30 p-4 text-center text-sm text-red-600 dark:text-red-400">
 						{loadError}
-						<button onclick={() => loadData()} class="ml-2 underline">Retry</button>
+						<button onclick={() => loadData(true)} class="ml-2 underline">Retry</button>
 					</div>
 				{:else}
 					<!-- Hour axis header -->
@@ -382,16 +409,19 @@ import { authState, initAuth } from '$lib/stores.svelte.js';
 
 					<!-- Day rows -->
 					<div class="space-y-0.5">
-						{#each gridData as { date, log, primarySegs, backSegs }}
+						{#each gridData as { date, sessions, minutesAsleep, segments, awakenings, outOfBed } (date)}
 							{@const isSelected = selectedDate === date}
+							{@const hasSleep = sessions.length > 0}
 
 							<button
-								onclick={() => { if (log) selectedDate = isSelected ? null : date; }}
+								onclick={() => { selectedDate = isSelected ? null : date; }}
+								disabled={!hasSleep}
+								aria-pressed={isSelected}
 								class="flex w-full items-center gap-2 rounded-lg px-1 py-1 transition-colors
-									{isSelected ? 'bg-indigo-100 dark:bg-indigo-900/40 ring-1 ring-indigo-400 dark:ring-indigo-600' : log ? 'hover:bg-gray-100 dark:hover:bg-slate-800/60' : ''}
-									{log ? 'cursor-pointer' : 'cursor-default'}"
+									{isSelected ? 'bg-indigo-100 dark:bg-indigo-900/40 ring-1 ring-indigo-400 dark:ring-indigo-600' : hasSleep ? 'hover:bg-gray-100 dark:hover:bg-slate-800/60' : ''}
+									{hasSleep ? 'cursor-pointer' : 'cursor-default'}"
 							>
-								<span class="w-28 shrink-0 text-left text-sm tabular-nums {dateLabelClass(date, !!log)}">
+								<span class="w-28 shrink-0 text-left text-sm tabular-nums {dateLabelClass(date, hasSleep)}">
 									{dateLabel(date)}
 								</span>
 
@@ -400,22 +430,19 @@ import { authState, initAuth } from '$lib/stores.svelte.js';
 										<div class="absolute inset-y-0 w-px bg-gray-300/80 dark:bg-slate-700/60" style="left:{pct}%"></div>
 									{/each}
 									<div class="absolute inset-y-0 w-px bg-gray-400 dark:bg-slate-500" style="left:{MIDNIGHT_PCT}%"></div>
-									{#each backSegs as seg}
-										<div
-											class="absolute inset-y-0 opacity-60"
-											style="left:{seg.left}%; width:{seg.width}%; background:{levelColor(seg.level)};"
-										></div>
+									{#each segments as segment}
+										<span class="absolute inset-y-0" style:left={`${segment.left}%`} style:width={`${segment.width}%`} style:background={stageStyles[segment.kind].color}></span>
 									{/each}
-									{#each primarySegs as seg}
-										<div
-											class="absolute inset-y-0"
-											style="left:{seg.left}%; width:{seg.width}%; background:{levelColor(seg.level)};"
-										></div>
+									{#each awakenings as segment}
+										<span title="Short awakening" class="absolute top-0 h-1.5 min-w-px bg-rose-400" style:left={`${segment.left}%`} style:width={`${segment.width}%`}></span>
+									{/each}
+									{#each outOfBed as segment}
+										<span title="Out of bed" class="absolute bottom-0 h-1.5 min-w-px bg-amber-300" style:left={`${segment.left}%`} style:width={`${segment.width}%`}></span>
 									{/each}
 								</div>
 
-								<span class="w-14 shrink-0 text-right text-sm tabular-nums {log ? 'text-gray-700 dark:text-slate-300' : 'text-gray-300 dark:text-slate-700'}">
-									{log ? formatHHMM(log.minutesAsleep) : '—'}
+								<span class="w-14 shrink-0 text-right text-sm tabular-nums {hasSleep ? 'text-gray-700 dark:text-slate-300' : 'text-gray-300 dark:text-slate-700'}">
+									{formatDuration(minutesAsleep)}
 								</span>
 							</button>
 						{/each}
@@ -423,78 +450,88 @@ import { authState, initAuth } from '$lib/stores.svelte.js';
 
 					<!-- Legend -->
 					<div class="mt-4 flex flex-wrap gap-4">
-						{#each [['deep', 'Deep'], ['rem', 'REM'], ['light', 'Light'], ['wake', 'Awake']] as [phase, label]}
+						{#each Object.values(stageStyles) as { label, color }}
 							<div class="flex items-center gap-1.5">
-								<div class="h-3 w-3 rounded-sm" style="background:{levelColor(phase)};"></div>
-								<span class="text-xs text-gray-500 dark:text-slate-500">{label}</span>
+								<div class="h-3 w-3 rounded-sm" style:background={color}></div>
+								<span class="text-xs text-gray-500 dark:text-slate-400">{label}</span>
 							</div>
 						{/each}
+						<div class="flex items-center gap-1.5 text-xs text-gray-500 dark:text-slate-400">
+							<span class="h-1.5 w-3 rounded-sm bg-rose-400"></span>Short awakening
+						</div>
+						<div class="flex items-center gap-1.5 text-xs text-gray-500 dark:text-slate-400">
+							<span class="h-1.5 w-3 rounded-sm bg-amber-300"></span>Out of bed
+						</div>
 					</div>
 				{/if}
 			</div>
 
-			<!-- Detail panel -->
 			<div class="lg:col-span-1">
-				{#if selectedSleep?.mainSleep}
-					{@const log = selectedSleep.mainSleep}
-					{@const m = totalMinutes(log)}
-					{@const total = m.deep + m.light + m.rem + m.wake}
-					<div class="rounded-xl bg-gray-100 dark:bg-slate-800 p-5">
-						<h3 class="mb-1 font-semibold text-gray-800 dark:text-slate-200">
-							{new Date(selectedDate + 'T12:00:00').toLocaleDateString('default', {
+				{#if selection?.sessions.length}
+					<div class="rounded-xl bg-gray-100 p-5 dark:bg-slate-800">
+						<h3 class="mb-4 font-semibold text-gray-800 dark:text-slate-200">
+							{new Date(selection.date + 'T12:00:00').toLocaleDateString([], {
 								weekday: 'long', month: 'short', day: 'numeric'
 							})}
 						</h3>
-						<p class="mb-4 text-sm text-gray-600 dark:text-slate-400">
-							{new Date(log.startTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-							→
-							{new Date(log.endTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-						</p>
-
-						<div class="mb-5 space-y-3">
-							{#each [['deep', m.deep], ['rem', m.rem], ['light', m.light], ['wake', m.wake]] as [phase, mins]}
-								{#if total > 0}
-									<div>
-										<div class="mb-1 flex justify-between text-xs">
-											<span class="text-gray-700 dark:text-slate-300">{phaseLabel(phase as string)}</span>
-											<span class="text-gray-500 dark:text-slate-500">{formatDuration(mins as number)}</span>
-										</div>
-										<div class="h-2.5 w-full overflow-hidden rounded-full bg-gray-200 dark:bg-slate-700">
-											<div
-												class="h-full rounded-full transition-all"
-												style="width:{((mins as number) / total) * 100}%; background:{levelColor(phase as string)};"
-											></div>
-										</div>
+						{#each selection.sessions as log (log.id)}
+							{@const stageTotal = log.stageMinutes.reduce((sum, entry) => sum + entry.minutes, 0)}
+							<div class="border-t border-gray-200 py-3 first:border-0 dark:border-slate-700">
+								<h4 class="text-sm font-semibold text-gray-800 dark:text-slate-200">
+									{log.main ? 'Main sleep' : log.nap ? 'Nap' : 'Sleep session'}
+								</h4>
+								<p class="mb-3 text-sm text-gray-600 dark:text-slate-400">
+									{formatTime(log.start)} → {formatTime(log.end)}
+								</p>
+								{#if log.processing}
+									<p class="mb-3 text-sm text-gray-600 dark:text-slate-400">Sleep stages are still processing.</p>
+								{:else if stageTotal > 0}
+									<div class="mb-3 space-y-2">
+										{#each log.stageMinutes as { stage, minutes }}
+											<div>
+												<div class="flex justify-between text-xs text-gray-600 dark:text-slate-400">
+													<span>{stageStyles[stage].label}</span><span>{formatDuration(minutes)}</span>
+												</div>
+												<div class="mt-1 h-1.5 overflow-hidden rounded-full bg-gray-200 dark:bg-slate-700">
+													<div class="h-full rounded-full" style:width={`${minutes / stageTotal * 100}%`} style:background={stageStyles[stage].color}></div>
+												</div>
+											</div>
+										{/each}
 									</div>
+								{:else if !log.segments.length}
+									<p class="mb-3 text-sm text-gray-600 dark:text-slate-400">Sleep stages are unavailable.</p>
 								{/if}
-							{/each}
-						</div>
-
-						<div class="grid grid-cols-2 gap-3">
-							<div class="rounded-lg bg-gray-200 dark:bg-slate-700/50 p-3">
-								<div class="text-xs text-gray-500 dark:text-slate-500">Total Sleep</div>
-								<div class="font-semibold text-gray-800 dark:text-slate-200">{formatDuration(log.minutesAsleep)}</div>
+								<dl class="grid grid-cols-2 gap-2 text-sm text-gray-800 dark:text-slate-200">
+									<div>
+										<dt class="text-xs text-gray-500 dark:text-slate-400">Total sleep</dt>
+										<dd>{formatDuration(log.minutesAsleep)}</dd>
+									</div>
+									<div>
+										<dt class="text-xs text-gray-500 dark:text-slate-400">Sleep period</dt>
+										<dd>{formatDuration(log.minutesInSleepPeriod)}</dd>
+									</div>
+									<div>
+										<dt class="text-xs text-gray-500 dark:text-slate-400">Awake</dt>
+										<dd>{formatDuration(log.minutesAwake)}</dd>
+									</div>
+									{#if log.shortAwakenings.length}
+										<div>
+											<dt class="text-xs text-gray-500 dark:text-slate-400">Short awakenings</dt>
+											<dd>{log.shortAwakenings.length}</dd>
+										</div>
+									{/if}
+									{#if log.outOfBed.length}
+										<div>
+											<dt class="text-xs text-gray-500 dark:text-slate-400">Out of bed segments</dt>
+											<dd>{log.outOfBed.length}</dd>
+										</div>
+									{/if}
+								</dl>
 							</div>
-							<div class="rounded-lg bg-gray-200 dark:bg-slate-700/50 p-3">
-								<div class="text-xs text-gray-500 dark:text-slate-500">Time in Bed</div>
-								<div class="font-semibold text-gray-800 dark:text-slate-200">{formatDuration(log.timeInBed)}</div>
-							</div>
-							<div class="rounded-lg bg-gray-200 dark:bg-slate-700/50 p-3">
-								<div class="text-xs text-gray-500 dark:text-slate-500">Efficiency</div>
-								<div class="font-semibold text-gray-800 dark:text-slate-200">{log.efficiency}%</div>
-							</div>
-							<div class="rounded-lg bg-gray-200 dark:bg-slate-700/50 p-3">
-								<div class="text-xs text-gray-500 dark:text-slate-500">Awake</div>
-								<div class="font-semibold text-gray-800 dark:text-slate-200">{formatDuration(m.wake)}</div>
-							</div>
-						</div>
-					</div>
-				{:else if selectedDate}
-					<div class="rounded-xl bg-gray-100 dark:bg-slate-800 p-5 text-center text-sm text-gray-500 dark:text-slate-500">
-						No sleep data for this day.
+						{/each}
 					</div>
 				{:else}
-					<div class="rounded-xl bg-gray-50 dark:bg-slate-800/40 p-5 text-center text-sm text-gray-400 dark:text-slate-600">
+					<div class="rounded-xl bg-gray-50 p-5 text-center text-sm text-gray-500 dark:bg-slate-800/40 dark:text-slate-400">
 						Select a day to see details.
 					</div>
 				{/if}
