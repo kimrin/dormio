@@ -8,29 +8,30 @@
 		<p>dormio takes your privacy seriously. Here is what you need to know:</p>
 
 		<h2 class="text-base font-semibold text-slate-300">Data we access</h2>
-		<p>With your permission, this app accesses your Fitbit sleep data via the Fitbit API.</p>
+		<p>With your permission, Dormio reads your sleep records and stages from the Google Health API to display your sleep calendar.</p>
 
 		<h2 class="text-base font-semibold text-slate-300">Data storage</h2>
 		<p>
-			All data is stored locally in your browser (localStorage). Nothing is sent to any external
-			server other than the Fitbit API directly.
+			Your access token and sleep records stay in the page's memory. The page connects
+			directly to Google for authorization and sleep data. Dormio keeps your theme preference
+			in browser storage.
 		</p>
 
 		<h2 class="text-base font-semibold text-slate-300">Third parties</h2>
 		<p>
-			This app uses the Fitbit API. Your use of Fitbit is subject to
+			Dormio’s use of information received from Google APIs adheres to the
 			<a
-				href="https://www.fitbit.com/global/us/legal/privacy-policy"
+				href="https://developers.google.com/terms/api-services-user-data-policy"
 				class="text-indigo-400 hover:underline"
 				target="_blank"
-				rel="noopener noreferrer">Fitbit's Privacy Policy</a
-			>.
+				rel="noopener noreferrer">Google API Services User Data Policy</a
+			>, including the Limited Use requirements.
 		</p>
 
 		<h2 class="text-base font-semibold text-slate-300">Revoking access</h2>
 		<p>
-			You can disconnect at any time using the Disconnect button in the app, or revoke access
-			directly from your Fitbit account settings.
+			Disconnect clears the local session. To withdraw Dormio’s access, remove it from your
+			<a href="https://myaccount.google.com/connections" class="text-indigo-400 hover:underline">Google Account connections</a>.
 		</p>
 	</div>
 	<a href="{base}/" class="mt-8 inline-block text-indigo-400 hover:underline">← Back</a>

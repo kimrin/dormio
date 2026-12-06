@@ -32,10 +32,15 @@ jobs:
         run: npm ci
 
       - name: Build
-        run: npm run build
+        run: |
+          if [[ -z "$VITE_GOOGLE_CLIENT_ID" ]]; then
+            echo '::error::Set the GOOGLE_CLIENT_ID repository variable before deploying Dormio.'
+            exit 1
+          fi
+          npm run build
         env:
           BASE_PATH: '/${{ github.event.repository.name }}'
-          VITE_FITBIT_CLIENT_ID: ${{ secrets.FITBIT_CLIENT_ID }}
+          VITE_GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
